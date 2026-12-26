@@ -17,6 +17,26 @@ struct SignInResult {
     let session: ALTAppleAPISession
 }
 
+/// Tracks whether a 2FA or account-repair prompt was shown during sign-in.
+/// Once either appears, an anisette-identity retry must not resubmit
+/// credentials (or a verification code) or re-prompt the user.
+private final class VerificationRequestedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = false
+
+    var isRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested
+    }
+
+    func markRequested() {
+        lock.lock()
+        defer { lock.unlock() }
+        requested = true
+    }
+}
+
 final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext, SignInResult>, @unchecked Sendable {
     
     private var appleIDEmailAddress: String?
@@ -142,33 +162,101 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         }
     }
     
+    // Apple currently rejects most newly generated anisette identities at
+    // GrandSlam sign-in (-20970 / -29004), and a refused identity is never
+    // accepted later. Retry with a fresh identity (cleared adi.pb, next
+    // anisette server) instead of failing immediately. -20970 is also the
+    // wrong-password code, so attempts stay bounded. Needs proper testing.
+    private static let maxAnisetteIdentityAttempts = 8
+    private static let anisetteIdentityRejectionCodes: Set<Int> = [-20970, -29004]
+
     private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
         self.appleIDEmailAddress = appleID
-        
-        let anisetteData = try await self.getAnisetteData()
         let handler = self.signInHandler
-        
-        let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+        let verificationRequested = VerificationRequestedFlag()
 
-        let (account, session) = try await AuthManager.shared.signIn(
-            appleID: appleID,
-            password: password,
-            anisetteData: anisetteData,
-            xcodeVersion: xcodeVersion,
-            accountRepairHandler: { url, message in
-                await handler.accountRepair(url: url, message: message)
-            },
-            verificationHandler: { request in
-                try await handler.verificationCode(for: request)
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let anisetteData = try await self.getAnisetteData()
+                let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+
+                let (account, session) = try await AuthManager.shared.signIn(
+                    appleID: appleID,
+                    password: password,
+                    anisetteData: anisetteData,
+                    xcodeVersion: xcodeVersion,
+                    accountRepairHandler: { url, message in
+                        verificationRequested.markRequested()
+                        await handler.accountRepair(url: url, message: message)
+                    },
+                    verificationHandler: { request in
+                        verificationRequested.markRequested()
+                        return try await handler.verificationCode(for: request)
+                    }
+                )
+
+                AuthManager.shared.adsid = session.dsid
+                AuthManager.shared.xcodeToken = session.authToken
+                AuthManager.shared.currentAppleID = appleID
+                AuthManager.shared.password = password
+
+                return (account, session)
+            } catch {
+                let rejectionCode = Self.anisetteIdentityRejectionCode(in: error)
+                guard let rejectionCode,
+                      attempt < Self.maxAnisetteIdentityAttempts,
+                      !verificationRequested.isRequested,
+                      !self.isCancelled
+                else {
+                    throw error
+                }
+
+                self.debugLog("[SignInOperation] Sign-in attempt \(attempt)/\(Self.maxAnisetteIdentityAttempts) rejected with \(rejectionCode); clearing adi.pb and retrying with a fresh anisette identity.")
+                await self.resetAnisetteIdentityForRetry()
             }
-        )
-        
-        AuthManager.shared.adsid = session.dsid
-        AuthManager.shared.xcodeToken = session.authToken
-        AuthManager.shared.currentAppleID = appleID
-        AuthManager.shared.password = password
-        
-        return (account, session)
+        }
+    }
+
+    /// Returns the GrandSlam identity-rejection code carried by `error`, if any.
+    /// SideSign may surface it as the NSError code, an underlying error, or only
+    /// inside the localized description (e.g. "...incorrectly. (-20970)").
+    private static func anisetteIdentityRejectionCode(in error: Error) -> Int? {
+        var pending: [NSError] = [error as NSError]
+        var visited = Set<ObjectIdentifier>()
+        while let current = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(current)).inserted else { continue }
+            if anisetteIdentityRejectionCodes.contains(current.code) {
+                return current.code
+            }
+            pending.append(contentsOf: current.underlyingErrors.map { $0 as NSError })
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                pending.append(underlying)
+            }
+        }
+
+        let description = (error as NSError).localizedDescription
+        return anisetteIdentityRejectionCodes.first { description.contains("(\($0))") }
+    }
+
+    private func resetAnisetteIdentityForRetry() async {
+        // Same adi.pb clear as Settings > Reset adi.pb, without signing out:
+        // the next fetch provisions a fresh identity instead of reusing the
+        // refused one. Headers/config are preserved.
+        AnisetteConfigManager.shared.anisetteAdiBlob = nil
+        AnisetteDataManager.shared.clearCache()
+
+        // Rotate to the next configured server. fetchRemote() honours
+        // menuAnisetteURL as its start index even when rotation is disabled,
+        // so advancing it here moves the next attempt to another server.
+        let servers = await AnisetteServersManager.shared.getActiveServerURLs()
+        if servers.count > 1,
+           let currentIndex = servers.firstIndex(of: UserDefaults.standard.menuAnisetteURL) {
+            let nextServer = servers[(currentIndex + 1) % servers.count]
+            UserDefaults.standard.menuAnisetteURL = nextServer
+            self.debugLog("[SignInOperation] Rotated anisette server to \(nextServer) for sign-in retry.")
+        }
     }
 
 
