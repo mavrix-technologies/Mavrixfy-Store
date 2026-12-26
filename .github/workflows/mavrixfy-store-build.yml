@@ -10,8 +10,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Install CocoaPods
-        run: pod install
       - name: Build unsigned IPA
         run: make build fakesign ipa
       - name: Upload IPA
