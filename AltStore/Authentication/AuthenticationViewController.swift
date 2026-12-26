@@ -187,8 +187,8 @@ private extension AuthenticationViewController
                     let toastView = ToastView(error: error)
                     toastView.show(in: self)
                     toastView.backgroundColor = .white
-                    toastView.textLabel.textColor = .altPrimary
-                    toastView.detailTextLabel.textColor = .altPrimary
+                    toastView.textLabel.textColor = .systemRed
+                    toastView.detailTextLabel.textColor = UIColor(white: 0.15, alpha: 1.0)
                     self.toastView = toastView
                     
                     self.signInButton.isIndicatingActivity = false
