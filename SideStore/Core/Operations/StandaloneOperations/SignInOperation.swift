@@ -189,7 +189,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                     xcodeVersion: xcodeVersion,
                     accountRepairHandler: { url, message in
                         verificationRequested.markRequested()
-                        await handler.accountRepair(url: url, message: message)
+                        return await handler.accountRepair(url: url, message: message)
                     },
                     verificationHandler: { request in
                         verificationRequested.markRequested()
