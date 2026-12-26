@@ -116,7 +116,7 @@ private struct WelcomeStep: View {
                 .onAppear { isBreathing = true }
 
             VStack(spacing: 8) {
-                Text(NSLocalizedString("Welcome to SideStore", comment: ""))
+                Text(NSLocalizedString("Welcome to Mavrix Store", comment: ""))
                     .font(.system(size: 28, weight: .bold))
                     .multilineTextAlignment(.center)
 
