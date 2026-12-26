@@ -10,8 +10,6 @@ workflows:
         - pattern: develop
           include: true
     scripts:
-      - name: Install CocoaPods
-        script: pod install
       - name: Build unsigned IPA
         script: make build fakesign ipa
     artifacts:
