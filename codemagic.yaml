@@ -10,6 +10,8 @@ workflows:
         - pattern: develop
           include: true
     scripts:
+      - name: Install ldid
+        script: brew install ldid
       - name: Build unsigned IPA
         script: make build fakesign ipa
     artifacts:
